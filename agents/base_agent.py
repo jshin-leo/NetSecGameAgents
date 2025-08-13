@@ -142,3 +142,44 @@ class BaseAgent(ABC):
         else:
             self._logger.error(f'\rReset failed! (status: {status}, msg:{message}')
             return None
+
+    # 20250730 for MAML Agent: ActionType.ResetGameKeepLayout
+    def request_game_reset_keep_layout(self, request_trajectory=False)->Observation:
+        """
+        Method for requesting restart of the game.
+        """
+        self._logger.debug("Requesting game reset & keep layout")
+        status, observation_dict, message = self.communicate(Action(ActionType.ResetGameKeepLayout, parameters={"request_trajectory":request_trajectory}))
+        if status:
+            self._logger.debug('\tReset successful')
+            return Observation(GameState.from_dict(observation_dict["state"]), observation_dict["reward"], observation_dict["end"], message)
+        else:
+            self._logger.error(f'\rReset failed! (status: {status}, msg:{message}')
+            return None
+
+    def _connect_socket(self):
+        """
+        Internal helper to (re)open the TCP socket connection.
+        """
+        # Close existing socket if present
+        if self._socket:
+            try:
+                self._socket.close()
+                self._logger.info("Existing socket closed")
+            except Exception as e:
+                self._logger.warning(f"Error closing socket: {e}")
+        # Create and connect new socket
+        try:
+            self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._socket.connect(self._connection_details)
+            self._logger.info(f"Socket connected to {self._connection_details}")
+        except socket.error as e:
+            self._logger.error(f"Socket error on connect: {e}")
+            self._socket = None
+    
+    def reconnect(self):
+        """
+        Public method to tear down and reopen the TCP connection.
+        """
+        self._logger.info("Reconnecting socket...")
+        self._connect_socket()
