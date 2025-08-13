@@ -68,7 +68,7 @@ def generate_valid_actions(state: GameState, include_blocks=False)->list:
                 valid_actions.add(Action(ActionType.FindServices, parameters={"target_host": host, "source_host": src_host,}))
         # Service Exploits
         for host, service_list in state.known_services.items():
-            if not is_fw_blocked(state, src_host,host):
+            if not is_fw_blocked(state, src_host,host) and not host in state.controlled_hosts:
                 for service in service_list:
                     valid_actions.add(Action(ActionType.ExploitService, parameters={"target_host": host,"target_service": service,"source_host": src_host,}))
     # Data Scans

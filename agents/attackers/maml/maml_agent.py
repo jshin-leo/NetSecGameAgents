@@ -47,7 +47,7 @@ log_filename = f"maml_agent_log.txt"
 sys.stdout = Logger(log_filename)
 
 class PolicyNetwork(nn.Module):
-    # Input: observations (state: 11D vector (source:3, target:5, global:3) )
+    # Input: observations (state: 12D vector (source:3, target:6, global:3) )
     # Output: probability distribution over 5 actions (ScanNetwork, FindServices, FindData, ExploitService, ExfiltrateData)
     def __init__(self, input_dim=12, hidden_dim=(64,64), output_dim=5):
         super(PolicyNetwork, self).__init__()
@@ -225,23 +225,23 @@ class MAMLAgent(BaseAgent):
 
     def select_action(self, observation: Observation, params=None):
         state = observation.state
-        # For Checking
-        # print("\n[Current Observation]")
-        # print(f"  • Known Networks : {', '.join(map(str, state.known_networks))}")
-        # print(f"  • Known Hosts    : {', '.join(map(str, state.known_hosts))}")
-        # print(f"  • Controlled     : {', '.join(map(str, state.controlled_hosts))}")
-        # print(f"  • Known Services : { {str(k): [s.name for s in v] for k, v in state.known_services.items()} }")
-        # print(f"  • Known Data     :")
-        # for host_ip, data_items in state.known_data.items():
-        #     print(f"     - Host {host_ip}:")
-        #     for d in data_items:
-        #         print(f"         • ID: {d.id}, Owner: {d.owner}, Type: {d.type}, Size: {d.size}")
-        # print(f"  • Blocked Hosts  : { {str(k): [str(b) for b in v] for k, v in state.known_blocks.items()} }\n")
-
+        self._logger.info("[Current Observation]")
+        self._logger.info(f"  • Known Networks : {', '.join(map(str, state.known_networks))}")
+        self._logger.info(f"  • Known Hosts    : {', '.join(map(str, state.known_hosts))}")
+        self._logger.info(f"  • Controlled     : {', '.join(map(str, state.controlled_hosts))}")
+        self._logger.info(f"  • Known Services : { {str(k): [s.name for s in v] for k, v in state.known_services.items()} }")
+        self._logger.info("  • Known Data     :")
+        for host_ip, data_items in state.known_data.items():
+            self._logger.info(f"     - Host {host_ip}:")
+            for d in data_items:
+                self._logger.info(f"         • ID: {d.id}, Owner: {d.owner}, Type: {d.type}, Size: {d.size}")
+        self._logger.info(f"  • Blocked Hosts  : { {str(k): [str(b) for b in v] for k, v in state.known_blocks.items()} }\n")
+        
         valid_actions = generate_valid_actions(state)
-        # print(f"        - valid_actions: {valid_actions}")
+        self._logger.info(f"        - valid_actions: {valid_actions}")
+
         if not valid_actions:
-            return choice(valid_actions), None, None, None
+            return None, None, None, None
 
         # Build ActionType→idx mapping via your idx_to_actiontype
         # (we assume there are 5 discrete action types 0..4)
@@ -271,36 +271,28 @@ class MAMLAgent(BaseAgent):
             mapping.append((a, type2idx[a.action_type]))
 
         if not batch_vecs:
-            return choice(valid_actions), None, None, None
+            return None, None, None, None
 
         batch     = torch.stack(batch_vecs).to(device)       # [N,D]
         logits    = self.policy(batch, params=params)       # [N,5]
-        probs     = F.softmax(logits, dim=-1)               # [N,5]
+        # [3rd approach] 
+        # it learn “increase the probability of the chosen candidate among all candidates,” not just “like this action type.""
+        # Build a tensor of action-type indices (one per candidate)
+        type_idx_tensor = torch.tensor(
+            [idx for (_, idx) in mapping], device=logits.device, dtype=torch.long
+        )  # [N]
 
-        # [1st approach] Score each candidate by its own action‐type probability, select the best action
-        # scores = [probs[i, idx].item() for i, (_, idx) in enumerate(mapping)]
-        # best  = int(np.argmax(scores))
-        # print(f"scores:{scores}")
-        # print(f"best score picked: {best}")
+        # Candidate logits: pick the logit for each candidate's ActionType → [N]
+        cand_logits = logits.gather(dim=1, index=type_idx_tensor.view(-1, 1)).squeeze(1)  # [N]
 
-        # [2nd approach] Distribution and sampling instead of arg-max
-        scores = torch.stack([
-            probs[i, idx] 
-            for i, (_, idx) in enumerate(mapping)
-        ])  # [N]
-        # normalize to make a valid distribution
-        dist = Categorical(scores / scores.sum())
-        best = dist.sample().item()  # sample one of the N candidates
-        # print(f"scores: {scores.tolist()}")
-        # print(f"Sampled score: {best}")
-        
-        best_action, best_idx = mapping[best]
-        best_vec    = batch_vecs[best]
-        best_logits = logits[best]
-        # print(f"best action: {best_action}, best_idx: {best_idx}, best_vec: {best_vec}, best_logits: {best_logits}")
+        # Make a single N-way distribution over candidates and sample
+        dist = Categorical(logits=cand_logits)  # Converts bigger logits into higher probabilities
+        best = dist.sample().item()  # index in [0..N-1]
 
+        best_action, _ = mapping[best]
+        best_vec = batch_vecs[best]
 
-        return best_action, best_vec, best_logits, best_idx
+        return best_action, best_vec, cand_logits, best
 
     def play_game(self, params=None, keep_layout=False):
         """
@@ -308,13 +300,13 @@ class MAMLAgent(BaseAgent):
         """
         if keep_layout: # in single task, network layout (topology and IPs) must remain fixed.
             # This doesn't use use_dynamic_addresses. → work as False 
+            self._logger.info(f"[Using Same Network Layout.]")
             observation = self.request_game_reset_keep_layout()
-            # print("★★★ [Using Same Network Layout.]")
 
         else: # new task, new batch, network layout should be changed.
             # use_dynamic_addresses = True
+            self._logger.info(f"[Reset the game]")
             observation = self.request_game_reset()  
-            # print("★★★ [Reset the game]")
         
         last_observation = observation
         total_reward = 0
@@ -325,10 +317,9 @@ class MAMLAgent(BaseAgent):
         goal_info = observation.info if observation and observation.info else {}
         goal_ip = goal_info.get("goal_ip", None) or goal_info.get("goal", None)
         goal_desc = goal_info.get("goal_description", "Unknown")
-        # print(f"\n🚀 [NEW EPISODE STARTED]") # For Checking
-        # print(f"    → Goal: {goal_desc}")
-        
+
         self._logger.info("Playing one episode")
+        self._logger.info(f"    → Goal: {goal_desc}")
         
         # 2) roll out until terminal
         while observation and not observation.end:
@@ -359,8 +350,7 @@ class MAMLAgent(BaseAgent):
         # 3) at end, last_observation holds our final valid step
         total_reward = np.sum(episodic_returns)
         self._logger.info(f"Episode ended → return={total_reward}, steps={num_steps}")
-        # For Checking
-        # print(f"[play_game] Final Observation → end={last_observation.end}, info={last_observation.info}")
+        self._logger.info(f"Final Observation → end={last_observation.end}, info={last_observation.info}")
 
         return last_observation, total_reward, num_steps, training_data
     
@@ -369,13 +359,11 @@ class MAMLAgent(BaseAgent):
         training_data_all = []
         all_total_rewards = []
         wins = detected = max_steps = 0
-        num_win_steps = num_detected_steps = num_max_steps_steps = []
-        num_win_returns = num_detected_returns = num_max_steps_returns = []
+        num_win_steps, num_detected_steps, num_max_steps_steps = [], [], []
+        num_win_returns, num_detected_returns, num_max_steps_returns = [], [], []
 
         # register once
         self.register()
-        # For Checking
-        # print(f" [Agent Registered - It'll run {total_episodes} episodes.] ")
 
         for i in range(total_episodes):
             
@@ -400,7 +388,6 @@ class MAMLAgent(BaseAgent):
             episodes.append(last_obs)
             training_data_all.append(training_data)
             all_total_rewards.append(total_reward)
-            # print(" [Environment Reset]")
 
         self.log_performance(
             episode=total_episodes,
@@ -444,43 +431,38 @@ class MAMLAgent(BaseAgent):
 
     def process_training_data(self, training_data_all):
         """
-        Flattens episode training data and computes log probabilities.
-
-        Args:
-            training_data_all: List of episode lists. Each inner list contains
-                            (state_vec, logits, action_idx, reward) tuples.
-
+        training_data_all: list of episodes; each ep is a list of
+            (state_vec, cand_logits[N], chosen_idx, reward)
         Returns:
-            log_probs: Tensor of log probabilities for selected actions.
-            rewards: Tensor of rewards.
-            states: List of state vectors.
+            log_probs [total_steps], returns [total_steps], []
         """
-        # Extract...
-            #   - state_vecs: List of 1D tensors (state vectors) per step
-            #   - logits: List of raw logits from policy
-            #   - action_idxs: Chosen action indices
-            #   - rewards: Reward per step
-            #   → Flatten steps from multiple episodes
-        flat_steps = [step for ep in training_data_all for step in ep]
-        if not flat_steps:
-            return torch.tensor([], device=device), torch.tensor([], device=device), []
-        
-        state_vecs, logits, action_idxs, rewards = zip(*flat_steps)
+        all_log_probs, all_returns = [], []
 
-        # log_probs = []
-        # for l, a in zip(logits, action_idxs):
-        #     probs = F.softmax(l, dim=0)
-        #     log_p = torch.log(probs[a] + 1e-8)  # prevent log(0)
-        #     log_probs.append(log_p)
+        for ep in training_data_all:
+            if not ep:
+                continue
+            _, cand_logits_list, chosen_idx_list, rewards = zip(*ep)
 
-        # log_probs = torch.stack(log_probs)
-        log_probs = torch.stack([
-            torch.log(F.softmax(l, dim=0)[a] + 1e-8)
-            for l, a in zip(logits, action_idxs)
-        ])
-        rewards = torch.tensor(rewards, dtype=torch.float32)
+            # log-prob from the N-way candidate dist at each step
+            ep_log_probs = torch.stack([
+                F.log_softmax(cand_logits, dim=0)[idx]
+                for cand_logits, idx in zip(cand_logits_list, chosen_idx_list)
+            ])
 
-        return log_probs, rewards, state_vecs
+            rewards_t = torch.tensor(rewards, dtype=torch.float32, device=ep_log_probs.device)
+            ep_returns = self.compute_returns(rewards_t)  # discounted within the episode
+
+            all_log_probs.append(ep_log_probs)
+            all_returns.append(ep_returns)
+
+        if not all_log_probs:
+            d = device if torch.cuda.is_available() else 'cpu'
+            return torch.tensor([], device=d), torch.tensor([], device=d), []
+
+        log_probs = torch.cat(all_log_probs).to(device)
+        returns   = torch.cat(all_returns).to(device)
+        return log_probs, returns, []
+
 
     def compute_returns(self, rewards):
         returns = []
@@ -490,32 +472,17 @@ class MAMLAgent(BaseAgent):
             returns.insert(0, R)
         return torch.tensor(returns, dtype=torch.float32, device=device)
 
-    def compute_policy_loss_vanilla_RL(self, log_probs, rewards):
-        # returns = self.compute_returns(rewards) # how much total future reward.
-        # returns = (returns - returns.mean()) / (returns.std() + 1e-8)   # normalizing
-
-        # loss = -torch.sum(torch.stack(log_probs) * returns) # maximizing expected return 
-        
-        # # print(f"inner loop - inner step {i} loss: {loss}")
-        # return loss 
-
+    def compute_policy_loss_vanilla_RL(self, log_probs, returns):
         """
-        Accepts log_probs either as a list of scalars or a tensor;
-        computes normalized returns and returns the scalar policy loss.
+        'returns' are already per-episode discounted returns.
+        We just normalize and do REINFORCE.
         """
         if log_probs.numel() == 0:
             return torch.tensor(0.0, device=device)
 
-        # build a tensor of log_probs if needed
-        if isinstance(log_probs, (list, tuple)):
-            logp = torch.stack(log_probs)
-        else:
-            logp = log_probs
-        # compute returns
-        returns = self.compute_returns(rewards)
+        # Normalize returns for stability
         returns = (returns - returns.mean()) / (returns.std() + 1e-8)
-        # policy‐gradient loss
-        return -torch.sum(logp * returns)
+        return -torch.sum(log_probs * returns)
 
     def inner_loop(self):
         adapted_params = {name: param.clone().requires_grad_(True) for name, param in self.policy.named_parameters()}
@@ -531,10 +498,8 @@ class MAMLAgent(BaseAgent):
         for i in range(self.inner_steps):
             # Collect episodes with support set using current policy.
             episodes, training_data_all, all_total_rewards, win_rate = self.collect_episodes(self.meta_batch_size, params=adapted_params, keep_layout=True) 
-            log_probs, rewards, states = self.process_training_data(training_data_all)
-
-            # vanilla reinforcement loss   
-            loss = self.compute_policy_loss_vanilla_RL(log_probs, rewards)  
+            log_probs, returns, _ = self.process_training_data(training_data_all)
+            loss = self.compute_policy_loss_vanilla_RL(log_probs, returns)
            
             grads = torch.autograd.grad(loss, adapted_params.values(), create_graph=True, allow_unused=True)
             
@@ -556,7 +521,7 @@ class MAMLAgent(BaseAgent):
         # prepare accumulators 
         N = self.num_meta_batches
         B = self.inner_steps + 1
-        acc_before = np.zeros(B, dtype=np.float32)
+        acc_before = 0.0
         acc_after  = 0.0
         all_task_losses = [] 
         after_returns = []
@@ -574,12 +539,11 @@ class MAMLAgent(BaseAgent):
             _, training_data_all, total_rewards, win_rate = self.collect_episodes(self.test_batch_size, params=adapted_params, keep_layout=True)
             
             # accumulate returns across meta-batch
-            acc_before += np.array(before_returns)
+            acc_before += float(np.mean(before_returns))
             acc_after  += np.mean(total_rewards)
 
-            log_probs, rewards, states = self.process_training_data(training_data_all)
-            
-            loss = self.compute_policy_loss_vanilla_RL(log_probs, rewards)    # 1) vanilla reinforcement
+            log_probs, returns, _ = self.process_training_data(training_data_all)
+            loss = self.compute_policy_loss_vanilla_RL(log_probs, returns)
             all_task_losses.append(loss)
 
         self.optimizer.zero_grad()
@@ -597,7 +561,8 @@ class MAMLAgent(BaseAgent):
         self.optimizer.step()
         
         # now compute *average* before/after returns
-        avg_before = acc_before / N      # shape (inner_steps+1,)
+        # avg_before = acc_before / N      # shape (inner_steps+1,)
+        avg_before = np.array([acc_before / N], dtype=np.float32)  # single pre-adapt metric
         avg_after  = acc_after  / N      # scalar
 
         return meta_loss.item(), avg_before, avg_after
@@ -617,7 +582,7 @@ class MAMLAgent(BaseAgent):
             pre_adapt_rewards.append(np.mean(before_returns))
             
             # Query set evaluation (no further update)
-            _, _, total_rewards, win_rate = self.collect_episodes(self.test_batch_size, params=adapted_params)
+            _, _, total_rewards, win_rate = self.collect_episodes(self.test_batch_size, params=adapted_params, keep_layout=True)
             
             after_win_rates.append(win_rate)
             after_rewards.append(np.mean(total_rewards))  # average over query episodes
@@ -658,9 +623,9 @@ if __name__ == "__main__":
         raise ValueError("Only MAML agent is supported in this script.")
 
     # Hyperparameters for MAML
-    inner_lr = 0.005
-    outer_lr = 0.0001
-    inner_steps = 5
+    inner_lr = 0.001
+    outer_lr = 0.0002
+    inner_steps = 3
     max_steps = 100
     num_meta_batches = 5
     meta_batch_size = 10
@@ -743,23 +708,23 @@ if __name__ == "__main__":
                     mlflow.log_metric("eval_avg_reward", eval_avg_reward, step=epoch)
                     print(f"[Eval after Epoch {epoch}] initial avg reward: {eval_avg_before:.2f} Win Rate: {win_rate:.2f}%, Avg Reward: {eval_avg_reward:.2f} \n")
                     
-                    if win_rate > best_win_rate:
-                        best_win_rate = win_rate
-                        no_improve    = 0
-                        # save a checkpoint of the policy + optimizer
-                        torch.save({
-                            'epoch': epoch,
-                            'policy_state': agent.policy.state_dict(),
-                            'optimizer_state': agent.optimizer.state_dict(),
-                            'win_rate': best_win_rate
-                        }, path.join(args.logdir, "best_model.pth"))
-                    else:
-                        no_improve += 1
+                    # if win_rate > best_win_rate:
+                    #     best_win_rate = win_rate
+                    #     no_improve    = 0
+                    #     # save a checkpoint of the policy + optimizer
+                    #     torch.save({
+                    #         'epoch': epoch,
+                    #         'policy_state': agent.policy.state_dict(),
+                    #         'optimizer_state': agent.optimizer.state_dict(),
+                    #         'win_rate': best_win_rate
+                    #     }, path.join(args.logdir, "best_model.pth"))
+                    # else:
+                    #     no_improve += 1
 
-                    if no_improve >= patience:
-                        print(f"⏹️  Early stopping at epoch {epoch} (no improvement in {patience} evals).")
-                        early_stopping = epoch
-                        break
+                    # if no_improve >= patience:
+                    #     print(f"⏹️  Early stopping at epoch {epoch} (no improvement in {patience} evals).")
+                    #     early_stopping = epoch
+                    #     break
 
                 if epoch % 50 == 0 or epoch == args.meta_epochs or epoch == early_stopping:
                     # --- 1) Meta-Loss Plot ---
@@ -798,52 +763,6 @@ if __name__ == "__main__":
                     print(f"[Win-Rate Plot Saved] → {winrate_plot}")
 
             print("=== Training Completed ===")
-            
-            # # --- 1) Meta-Loss Plot ---
-            # plt.figure(figsize=(10, 5))
-            # plt.plot(meta_losses, label="Meta Loss", color="black", linestyle="--")
-            # plt.xlabel("Epoch")
-            # plt.ylabel("Meta-Loss")
-            # plt.title("Meta-Learning: Meta-Loss Over Epochs")
-            # plt.grid(True)
-            # plt.legend()
-            # plt.tight_layout()
-            # meta_plot = path.join(args.logdir, "meta_loss_plot.png")
-            # plt.savefig(meta_plot)
-            # print(f"[Meta-Loss Plot Saved] → {meta_plot}")
-
-
-            # # --- 2) Returns Plot ---
-            # plt.figure(figsize=(10, 5))
-            # plt.plot(before_adapt_returns, label="Train Pre-Adapt",     color="blue")
-            # plt.plot(after_adapt_returns,  label="Train Post-Adapt",    color="green")
-            # if eval_epochs:
-            #     plt.plot(eval_epochs, eval_before_adapt_returns, label="Eval Pre-Adapt",  linestyle=":", color="orange", marker="o")
-            #     plt.plot(eval_epochs, eval_after_adapt_returns,  label="Eval Post-Adapt", linestyle=":", color="red",    marker="o")
-            # plt.xlabel("Epoch")
-            # plt.ylabel("Return")
-            # plt.title("Meta-Learning: Returns Over Epochs")
-            # plt.grid(True)
-            # plt.legend()
-            # plt.tight_layout()
-            # returns_plot = path.join(args.logdir, "returns_plot.png")
-            # plt.savefig(returns_plot)
-            # print(f"[Returns Plot Saved] → {returns_plot}")
-
-
-            # # --- 3) Win-Rate Plot ---
-            # plt.figure(figsize=(10, 5))
-            # if eval_epochs:
-            #     plt.plot(eval_epochs, eval_win_rates, label="Eval Win Rate", linestyle="-.", marker="x", color="purple")
-            # plt.xlabel("Epoch")
-            # plt.ylabel("Win Rate (%)")
-            # plt.title("Meta-Learning: Evaluation Win Rate")
-            # plt.grid(True)
-            # plt.legend()
-            # plt.tight_layout()
-            # winrate_plot = path.join(args.logdir, "winrate_plot.png")
-            # plt.savefig(winrate_plot)
-            # print(f"[Win-Rate Plot Saved] → {winrate_plot}")
 
         print(f"Run saved at: {mlflow.get_tracking_uri()}, run_id: {run.info.run_id}")
         agent.terminate_connection()
